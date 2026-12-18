@@ -297,3 +297,67 @@ func TestSyncWifiServiceMirrorsPrimaryProxy(t *testing.T) {
 		t.Fatalf("disabled proxy dict did not mirror: %#v", gotProxies)
 	}
 }
+
+func TestSyncWifiServiceSkipsMissingAndNonEn0Services(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, scPrefsRelPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		otherID = "B9E1B4B0-1A2B-4C3D-8E4F-111111111111"
+		en0ID   = "C0E2B5C1-2B3C-4D4E-9F50-222222222222"
+		setID   = "D1F3C6D2-3C4D-4E5F-A061-333333333333"
+		missing = "00000000-0000-0000-0000-000000000000"
+	)
+	initial := map[string]any{
+		"CurrentSet": "/Sets/" + setID,
+		"NetworkServices": map[string]any{
+			otherID: map[string]any{
+				"Interface": map[string]any{"DeviceName": "en1", "Hardware": "AirPort", "Type": "Ethernet"},
+				"Proxies":   map[string]any{"HTTPEnable": uint64(1), "HTTPProxy": "192.0.2.30", "HTTPPort": uint64(8089)},
+			},
+			en0ID: map[string]any{
+				"Interface": map[string]any{"DeviceName": "en0", "Hardware": "AirPort", "Type": "Ethernet"},
+				"Proxies":   map[string]any{"HTTPEnable": uint64(1), "HTTPProxy": "192.0.2.40", "HTTPPort": uint64(8089)},
+			},
+		},
+		"Sets": map[string]any{
+			setID: map[string]any{
+				"Network": map[string]any{
+					"Global": map[string]any{
+						"IPv4": map[string]any{"ServiceOrder": []any{missing, otherID, en0ID}},
+					},
+					"Service": map[string]any{
+						otherID: map[string]any{"__LINK__": "/NetworkServices/" + otherID},
+						en0ID:   map[string]any{"__LINK__": "/NetworkServices/" + en0ID},
+					},
+				},
+			},
+		},
+	}
+	if err := writePlist(path, initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(root, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := map[string]any{}
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	dev := doc["NetworkServices"].(map[string]any)[wifiServiceID].(map[string]any)
+	got := dev["Proxies"].(map[string]any)["HTTPProxy"]
+	if got != "192.0.2.40" {
+		t.Fatalf("mirrored proxy = %v, want en0 service proxy 192.0.2.40", got)
+	}
+	order := doc["Sets"].(map[string]any)[setID].(map[string]any)["Network"].(map[string]any)["Global"].(map[string]any)["IPv4"].(map[string]any)["ServiceOrder"].([]any)
+	want := []any{wifiServiceID, missing, otherID, en0ID}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("ServiceOrder = %#v, want %#v", order, want)
+	}
+}

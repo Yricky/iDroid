@@ -199,10 +199,11 @@ func syncWifiService(root string, enable bool) error {
 	return writeFileAtomicMode(path, out, st.Mode().Perm())
 }
 
-// primaryServiceProxies returns the Proxies dictionary of the first service in
-// ServiceOrder that is not iDroid's synthetic service, and whether that service
-// has a Proxies dictionary at all. A disabled dictionary (no HTTPEnable) is
-// still mirrored so clearing the proxy clears iDroid's service too.
+// primaryServiceProxies returns the Proxies dictionary of the first real en0
+// service in ServiceOrder, and whether that service has a Proxies dictionary at
+// all. A disabled dictionary (no HTTPEnable) is still mirrored so clearing the
+// proxy clears iDroid's service too. Missing services and services on other
+// interfaces are skipped.
 func primaryServiceProxies(services map[string]any, order []any) (map[string]any, bool) {
 	for _, item := range order {
 		id, ok := item.(string)
@@ -211,6 +212,10 @@ func primaryServiceProxies(services map[string]any, order []any) (map[string]any
 		}
 		svc, _ := services[id].(map[string]any)
 		if svc == nil {
+			continue
+		}
+		iface, _ := svc["Interface"].(map[string]any)
+		if iface == nil || iface["DeviceName"] != "en0" {
 			continue
 		}
 		proxies, ok := svc["Proxies"].(map[string]any)
