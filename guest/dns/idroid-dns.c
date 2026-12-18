@@ -16,6 +16,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <notify.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -262,6 +263,7 @@ extern int necp_client_action(int necp_fd, uint32_t action, uint8_t* client_id,
     __asm__("_necp_client_action");
 
 #define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
+#define PROXY_KEY "State:/Network/Global/Proxies"
 
 enum { kNetRtFlags = 2, kRtfGateway = 0x2, kRtaxDst = 0, kRtaxGateway = 1, kRtaxMax = 8 };
 struct RouteMessage {
@@ -419,6 +421,153 @@ static int publish(SCDynamicStoreRef store, const struct Lease* lease, const str
   return done;
 }
 
+static bool cf_truthy(CFDictionaryRef dict, CFStringRef key) {
+  CFTypeRef value = CFDictionaryGetValue(dict, key);
+  if (!value) return false;
+  if (CFGetTypeID(value) == CFBooleanGetTypeID()) return CFBooleanGetValue((CFBooleanRef)value);
+  if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+    int n = 0;
+    return CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &n) && n != 0;
+  }
+  return false;
+}
+
+static bool proxy_enabled(CFDictionaryRef proxies) {
+  if (!proxies || CFGetTypeID(proxies) != CFDictionaryGetTypeID()) return false;
+  return cf_truthy(proxies, CFSTR("HTTPEnable")) || cf_truthy(proxies, CFSTR("HTTPSEnable")) ||
+         cf_truthy(proxies, CFSTR("SOCKSEnable")) || cf_truthy(proxies, CFSTR("ProxyAutoConfigEnable")) ||
+         cf_truthy(proxies, CFSTR("ProxyAutoDiscoveryEnable"));
+}
+
+// The real Wi-Fi service is the first non-synthetic service in ServiceOrder. Settings
+// writes proxy changes there; dev.idroid.en0 is only the service idroid-dns publishes.
+static CFStringRef primary_service_id(CFDictionaryRef doc) {
+  CFStringRef cur_set = CFDictionaryGetValue(doc, CFSTR("CurrentSet"));
+  if (cur_set && CFGetTypeID(cur_set) == CFStringGetTypeID()) {
+    CFRange prefix = CFStringFind(cur_set, CFSTR("/Sets/"), 0);
+    if (prefix.location != kCFNotFound) {
+      CFStringRef set_id = CFStringCreateWithSubstring(
+          NULL, cur_set,
+          CFRangeMake(prefix.location + prefix.length,
+                      CFStringGetLength(cur_set) - prefix.location - prefix.length));
+      if (set_id) {
+        CFDictionaryRef sets = CFDictionaryGetValue(doc, CFSTR("Sets"));
+        CFDictionaryRef set = sets && CFGetTypeID(sets) == CFDictionaryGetTypeID()
+                                  ? CFDictionaryGetValue(sets, set_id) : NULL;
+        CFRelease(set_id);
+        if (set && CFGetTypeID(set) == CFDictionaryGetTypeID()) {
+          CFDictionaryRef network = CFDictionaryGetValue(set, CFSTR("Network"));
+          CFDictionaryRef global = network && CFGetTypeID(network) == CFDictionaryGetTypeID()
+                                       ? CFDictionaryGetValue(network, CFSTR("Global")) : NULL;
+          CFDictionaryRef ipv4 = global && CFGetTypeID(global) == CFDictionaryGetTypeID()
+                                     ? CFDictionaryGetValue(global, CFSTR("IPv4")) : NULL;
+          CFArrayRef order = ipv4 && CFGetTypeID(ipv4) == CFDictionaryGetTypeID()
+                                 ? CFDictionaryGetValue(ipv4, CFSTR("ServiceOrder")) : NULL;
+          if (order && CFGetTypeID(order) == CFArrayGetTypeID()) {
+            for (CFIndex i = 0; i < CFArrayGetCount(order); ++i) {
+              CFStringRef id = CFArrayGetValueAtIndex(order, i);
+              if (id && CFGetTypeID(id) == CFStringGetTypeID() &&
+                  !CFEqual(id, CFSTR("dev.idroid.en0")))
+                return (CFStringRef)CFRetain(id);
+            }
+          }
+        }
+      }
+    }
+  }
+  return (CFStringRef)CFRetain(CFSTR("dev.idroid.en0"));
+}
+
+// Reads the primary real service's Proxies from preferences.plist. A disabled proxy
+// dictionary (Settings leaves one with no HTTPEnable/HTTPSEnable) returns NULL so the
+// global proxy key is removed and CFNetwork goes direct.
+static CFDictionaryRef read_preferences_proxies(void) {
+  CFURLRef url = CFURLCreateWithFileSystemPath(
+      NULL, CFSTR("/private/var/preferences/SystemConfiguration/preferences.plist"),
+      kCFURLPOSIXPathStyle, false);
+  if (!url) return NULL;
+  CFReadStreamRef stream = CFReadStreamCreateWithFile(NULL, url);
+  CFRelease(url);
+  if (!stream) return NULL;
+  CFDictionaryRef result = NULL;
+  if (CFReadStreamOpen(stream)) {
+    CFPropertyListRef plist = CFPropertyListCreateWithStream(NULL, stream, 0, kCFPropertyListImmutable, NULL, NULL);
+    CFReadStreamClose(stream);
+    if (plist) {
+      if (CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
+        CFDictionaryRef doc = (CFDictionaryRef)plist;
+        CFStringRef service_id = primary_service_id(doc);
+        CFDictionaryRef services = CFDictionaryGetValue(doc, CFSTR("NetworkServices"));
+        if (service_id && services && CFGetTypeID(services) == CFDictionaryGetTypeID()) {
+          CFDictionaryRef service = CFDictionaryGetValue(services, service_id);
+          if (service && CFGetTypeID(service) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef proxies = CFDictionaryGetValue(service, CFSTR("Proxies"));
+            if (proxy_enabled(proxies)) result = (CFDictionaryRef)CFRetain(proxies);
+          }
+        }
+        if (service_id) CFRelease(service_id);
+      }
+      CFRelease(plist);
+    }
+  }
+  CFRelease(stream);
+  return result;
+}
+
+// Builds State:/Network/Global/Proxies as CFNetwork expects it: the flat proxy dictionary
+// plus __SCOPED__/en0 for the only network interface iDroid exposes.
+static CFDictionaryRef global_proxy_dictionary(CFDictionaryRef proxies) {
+  if (!proxies) return NULL;
+  CFMutableDictionaryRef flat = CFDictionaryCreateMutableCopy(NULL, 0, proxies);
+  if (!flat) return NULL;
+  CFDictionaryRemoveValue(flat, CFSTR("__SCOPED__"));
+  CFMutableDictionaryRef scoped = CFDictionaryCreateMutable(
+      NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  if (!scoped) {
+    CFRelease(flat);
+    return NULL;
+  }
+  CFDictionarySetValue(scoped, CFSTR("en0"), flat);
+  CFMutableDictionaryRef global = CFDictionaryCreateMutableCopy(NULL, 0, flat);
+  if (global) CFDictionarySetValue(global, CFSTR("__SCOPED__"), scoped);
+  CFRelease(scoped);
+  CFRelease(flat);
+  return global;
+}
+
+static int publish_proxy(SCDynamicStoreRef store) {
+  CFDictionaryRef proxies = read_preferences_proxies();
+  CFDictionaryRef global = global_proxy_dictionary(proxies);
+  if (proxies) CFRelease(proxies);
+  CFPropertyListRef existing = store_copy(store, CFSTR(PROXY_KEY));
+  if (!global) {
+    if (!existing) return 1;
+    CFRelease(existing);
+    const void* keys[] = {CFSTR(PROXY_KEY)};
+    CFArrayRef gone = CFArrayCreate(NULL, keys, 1, &kCFTypeArrayCallBacks);
+    Boolean done = store_set(store, NULL, gone, NULL);
+    CFRelease(gone);
+    if (done) notify_post("com.apple.system.config.proxy_change");
+    if (!done) fprintf(stderr, "idroid-dns: cannot remove global proxies: %s\n", sc_error_string(sc_error()));
+    return done;
+  }
+  if (existing && CFEqual(existing, global)) {
+    CFRelease(existing);
+    CFRelease(global);
+    return 1;
+  }
+  if (existing) CFRelease(existing);
+  const void* keys[] = {CFSTR(PROXY_KEY)};
+  const void* values[] = {global};
+  CFDictionaryRef dict = dictionary(keys, values, 1);
+  Boolean done = store_set(store, dict, NULL, NULL);
+  CFRelease(dict);
+  CFRelease(global);
+  if (done) notify_post("com.apple.system.config.proxy_change");
+  if (!done) fprintf(stderr, "idroid-dns: cannot publish global proxies: %s\n", sc_error_string(sc_error()));
+  return done;
+}
+
 // Whether the store still has en0's service with the expected DNS ServerAddresses.
 static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns_list) {
   CFPropertyListRef dns = store_copy(store, CFSTR(SERVICE_KEY "DNS"));
@@ -465,6 +614,11 @@ static void publish_service(void) {
   void (^sync_now)(void) = ^{
     if (!store && !(store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL))) {
       fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
+      return;
+    }
+    if (!publish_proxy(store)) {
+      CFRelease(store);
+      store = NULL;
       return;
     }
     struct Lease now;
