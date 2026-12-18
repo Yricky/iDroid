@@ -455,23 +455,22 @@ static bool proxy_enabled(CFDictionaryRef proxies) {
 // The real en0 service in ServiceOrder. Settings writes proxy changes there;
 // dev.idroid.en0 is only the synthetic service idroid-dns publishes. Skip missing
 // or non-en0 services so a cellular/other service ahead of Wi-Fi cannot be chosen.
-static CFStringRef primary_service_id(CFDictionaryRef doc) {
+// An invalid service order is a read error. Only a valid search can disable the proxy.
+static enum ProxyReadStatus preferences_proxies(CFDictionaryRef doc, CFDictionaryRef* out) {
   CFDictionaryRef services = CFDictionaryGetValue(doc, CFSTR("NetworkServices"));
-  if (!services || CFGetTypeID(services) != CFDictionaryGetTypeID()) return NULL;
+  if (!services || CFGetTypeID(services) != CFDictionaryGetTypeID()) return kProxyReadError;
   CFStringRef cur_set = CFDictionaryGetValue(doc, CFSTR("CurrentSet"));
-  if (!cur_set || CFGetTypeID(cur_set) != CFStringGetTypeID()) return NULL;
-  CFRange prefix = CFStringFind(cur_set, CFSTR("/Sets/"), 0);
-  if (prefix.location == kCFNotFound) return NULL;
-  CFStringRef set_id = CFStringCreateWithSubstring(
-      NULL, cur_set,
-      CFRangeMake(prefix.location + prefix.length,
-                  CFStringGetLength(cur_set) - prefix.location - prefix.length));
-  if (!set_id) return NULL;
+  if (!cur_set || CFGetTypeID(cur_set) != CFStringGetTypeID()) return kProxyReadError;
+  CFStringRef prefix = CFSTR("/Sets/");
+  CFIndex start = CFStringGetLength(prefix), length = CFStringGetLength(cur_set);
+  if (!CFStringHasPrefix(cur_set, prefix) || start == length) return kProxyReadError;
+  CFStringRef set_id = CFStringCreateWithSubstring(NULL, cur_set, CFRangeMake(start, length - start));
+  if (!set_id) return kProxyReadError;
   CFDictionaryRef sets = CFDictionaryGetValue(doc, CFSTR("Sets"));
   CFDictionaryRef set = sets && CFGetTypeID(sets) == CFDictionaryGetTypeID()
                             ? CFDictionaryGetValue(sets, set_id) : NULL;
   CFRelease(set_id);
-  if (!set || CFGetTypeID(set) != CFDictionaryGetTypeID()) return NULL;
+  if (!set || CFGetTypeID(set) != CFDictionaryGetTypeID()) return kProxyReadError;
   CFDictionaryRef network = CFDictionaryGetValue(set, CFSTR("Network"));
   CFDictionaryRef global = network && CFGetTypeID(network) == CFDictionaryGetTypeID()
                                ? CFDictionaryGetValue(network, CFSTR("Global")) : NULL;
@@ -479,21 +478,28 @@ static CFStringRef primary_service_id(CFDictionaryRef doc) {
                              ? CFDictionaryGetValue(global, CFSTR("IPv4")) : NULL;
   CFArrayRef order = ipv4 && CFGetTypeID(ipv4) == CFDictionaryGetTypeID()
                          ? CFDictionaryGetValue(ipv4, CFSTR("ServiceOrder")) : NULL;
-  if (!order || CFGetTypeID(order) != CFArrayGetTypeID()) return NULL;
+  if (!order || CFGetTypeID(order) != CFArrayGetTypeID()) return kProxyReadError;
   for (CFIndex i = 0; i < CFArrayGetCount(order); ++i) {
     CFStringRef id = CFArrayGetValueAtIndex(order, i);
-    if (!id || CFGetTypeID(id) != CFStringGetTypeID() || CFEqual(id, CFSTR("dev.idroid.en0")))
-      continue;
+    if (!id || CFGetTypeID(id) != CFStringGetTypeID()) return kProxyReadError;
+    if (CFEqual(id, CFSTR("dev.idroid.en0"))) continue;
     CFDictionaryRef service = CFDictionaryGetValue(services, id);
-    if (!service || CFGetTypeID(service) != CFDictionaryGetTypeID()) continue;
+    if (!service) continue;
+    if (CFGetTypeID(service) != CFDictionaryGetTypeID()) return kProxyReadError;
     CFDictionaryRef iface = CFDictionaryGetValue(service, CFSTR("Interface"));
-    if (!iface || CFGetTypeID(iface) != CFDictionaryGetTypeID()) continue;
+    if (!iface) continue;
+    if (CFGetTypeID(iface) != CFDictionaryGetTypeID()) return kProxyReadError;
     CFStringRef device = CFDictionaryGetValue(iface, CFSTR("DeviceName"));
-    if (!device || CFGetTypeID(device) != CFStringGetTypeID() || !CFEqual(device, CFSTR("en0")))
-      continue;
-    return (CFStringRef)CFRetain(id);
+    if (!device) continue;
+    if (CFGetTypeID(device) != CFStringGetTypeID()) return kProxyReadError;
+    if (!CFEqual(device, CFSTR("en0"))) continue;
+    CFDictionaryRef proxies = CFDictionaryGetValue(service, CFSTR("Proxies"));
+    if (proxies && CFGetTypeID(proxies) != CFDictionaryGetTypeID()) return kProxyReadError;
+    if (!proxy_enabled(proxies)) return kProxyReadDisabled;
+    *out = (CFDictionaryRef)CFRetain(proxies);
+    return kProxyReadEnabled;
   }
-  return NULL;
+  return kProxyReadDisabled;
 }
 
 // Reads the real en0 service's Proxies from preferences.plist. A disabled proxy
@@ -517,35 +523,11 @@ static enum ProxyReadStatus read_preferences_proxies(CFDictionaryRef* out) {
   CFReadStreamClose(stream);
   CFRelease(stream);
   if (!plist) return kProxyReadError;
-  if (CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
-    CFRelease(plist);
-    return kProxyReadError;
-  }
-  CFDictionaryRef doc = (CFDictionaryRef)plist;
-  CFDictionaryRef services = CFDictionaryGetValue(doc, CFSTR("NetworkServices"));
-  if (!services || CFGetTypeID(services) != CFDictionaryGetTypeID()) {
-    CFRelease(plist);
-    return kProxyReadError;
-  }
-  CFStringRef service_id = primary_service_id(doc);
-  if (!service_id) {
-    CFRelease(plist);
-    return kProxyReadDisabled;
-  }
-  CFDictionaryRef service = CFDictionaryGetValue(services, service_id);
-  CFRelease(service_id);
-  if (!service || CFGetTypeID(service) != CFDictionaryGetTypeID()) {
-    CFRelease(plist);
-    return kProxyReadDisabled;
-  }
-  CFDictionaryRef proxies = CFDictionaryGetValue(service, CFSTR("Proxies"));
-  if (proxies && CFGetTypeID(proxies) != CFDictionaryGetTypeID()) {
-    CFRelease(plist);
-    return kProxyReadError;
-  }
-  if (proxy_enabled(proxies)) *out = (CFDictionaryRef)CFRetain(proxies);
+  enum ProxyReadStatus status = CFGetTypeID(plist) == CFDictionaryGetTypeID()
+                                    ? preferences_proxies((CFDictionaryRef)plist, out)
+                                    : kProxyReadError;
   CFRelease(plist);
-  return *out ? kProxyReadEnabled : kProxyReadDisabled;
+  return status;
 }
 
 // Builds State:/Network/Global/Proxies as CFNetwork expects it: the flat proxy dictionary
